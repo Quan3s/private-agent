@@ -1,8 +1,11 @@
 import 'dart:convert';
 import 'dart:developer' as developer;
+
 import 'package:http/http.dart' as http;
 import 'package:shared_preferences/shared_preferences.dart';
+
 import '../models/agent_action.dart';
+import '../models/agent_tools.dart';
 
 class AiResponse {
   final String content;
@@ -62,7 +65,9 @@ class AiService {
   static const String _systemPrompt = '''
 You are PrivateAgent, a helpful AI assistant that controls an Android phone. You can perform device actions and also have normal conversations.
 
-When the user wants to perform a device action, you MUST respond with ONLY a JSON object (no markdown, no code fences, no extra text) in this exact format:
+When the user wants to perform a device action, call exactly ONE of the provided tools with the correct arguments. Use execute_task for anything that needs more than one step. For plain conversation, answer normally in text and do not call a tool. Ignore any other tools that are not listed below (for example read, grep, shell, edit, websearch).
+
+If tool calling is unavailable for any reason, respond with ONLY a JSON object (no markdown, no code fences, no extra text) in this exact format:
 {"action": "action_name", "params": {"key": "value"}, "response": "What you say to the user"}
 
 Available actions and their params:
@@ -185,6 +190,69 @@ Answer questions, explain concepts, brainstorm, write emails/messages, and chat 
   bool get useScreenCompression => _useScreenCompression;
   bool get useSystemPrompt => _useSystemPrompt;
 
+  /// Convert the first recognised OpenAI tool call into PrivateAgent's action
+  /// JSON. Returns null when the model did not call one of our tools.
+  static String? actionJsonFromToolCalls(
+    dynamic toolCalls, {
+    required Set<String> allowedActions,
+    String response = '',
+  }) {
+    if (toolCalls is! List) return null;
+    for (final call in toolCalls) {
+      if (call is! Map) continue;
+      final function = call['function'];
+      if (function is! Map) continue;
+      final name = function['name']?.toString();
+      if (name == null || name.isEmpty || !allowedActions.contains(name)) {
+        continue;
+      }
+      final params = _toolCallArguments(function);
+      final reasoning = params.remove('reasoning');
+      return jsonEncode({
+        'action': name,
+        'params': params,
+        if (response.trim().isNotEmpty) 'response': response.trim(),
+        if (reasoning is String && reasoning.trim().isNotEmpty)
+          'reasoning': reasoning.trim(),
+        if (name == 'done') 'is_complete': true,
+      });
+    }
+    return null;
+  }
+
+  /// Extract plain text from a `send_reply` tool call.
+  static String? textFromReplyToolCalls(dynamic toolCalls) {
+    if (toolCalls is! List) return null;
+    for (final call in toolCalls) {
+      if (call is! Map) continue;
+      final function = call['function'];
+      if (function is! Map) continue;
+      if (function['name']?.toString() != AgentTools.replyToolName) continue;
+      final params = _toolCallArguments(function);
+      for (final key in const ['message', 'text', 'response']) {
+        final value = params[key];
+        if (value is String && value.trim().isNotEmpty) {
+          return value.trim();
+        }
+      }
+    }
+    return null;
+  }
+
+  static Map<String, dynamic> _toolCallArguments(Map function) {
+    final raw = function['arguments'];
+    if (raw is Map) return Map<String, dynamic>.from(raw);
+    if (raw is String && raw.trim().isNotEmpty) {
+      try {
+        final decoded = jsonDecode(raw);
+        if (decoded is Map) return Map<String, dynamic>.from(decoded);
+      } catch (_) {
+        // Malformed/partial arguments: the action can still run with defaults.
+      }
+    }
+    return {};
+  }
+
   int get _effectiveMaxTokens {
     // GLM is a reasoning model. With the app's 1,024-token default it can
     // consume the whole budget reasoning and finish without visible content.
@@ -245,6 +313,9 @@ Answer questions, explain concepts, brainstorm, write emails/messages, and chat 
         'messages': messages,
         'temperature': _temperature,
         'max_tokens': _effectiveMaxTokens,
+        if (isAgentMode) 'tools': AgentTools.chatTools,
+        if (!isAgentMode) 'tools': AgentTools.chatOnlyTools,
+        'tool_choice': 'auto',
       });
 
       developer.log(
@@ -293,8 +364,29 @@ Answer questions, explain concepts, brainstorm, write emails/messages, and chat 
         throw Exception('Unexpected API response format: $data');
       }
 
-      String assistantMessage =
-          data['choices'][0]['message']['content'] as String;
+      final choices = data['choices'];
+      if (choices is! List || choices.isEmpty) {
+        throw Exception('Unexpected API response format: $data');
+      }
+      final choice = choices.first;
+      final message = choice is Map ? choice['message'] : null;
+      final rawContent = message is Map ? message['content'] : null;
+      String assistantMessage = rawContent is String ? rawContent : '';
+
+      final toolCalls = message is Map ? message['tool_calls'] : null;
+      final toolAction = isAgentMode
+          ? actionJsonFromToolCalls(
+              toolCalls,
+              allowedActions: AgentTools.chatActionNames,
+              response: assistantMessage,
+            )
+          : null;
+      final replyText = textFromReplyToolCalls(toolCalls);
+      if (toolAction != null) {
+        assistantMessage = toolAction;
+      } else if (replyText != null) {
+        assistantMessage = replyText;
+      }
 
       // Strip <think> blocks commonly produced by reasoning models
       assistantMessage = assistantMessage
@@ -367,6 +459,8 @@ Answer questions, explain concepts, brainstorm, write emails/messages, and chat 
         'temperature': _temperature,
         'max_tokens': _effectiveMaxTokens,
         'stream': true,
+        'tools': isAgentMode ? AgentTools.chatTools : AgentTools.chatOnlyTools,
+        'tool_choice': 'auto',
       });
 
       final response = await client
@@ -391,6 +485,7 @@ Answer questions, explain concepts, brainstorm, write emails/messages, and chat 
       }
 
       final accumulatedContent = StringBuffer();
+      final toolCallBuffers = <int, Map<String, dynamic>>{};
       bool inThinkBlock = false;
 
       // Listen to response stream
@@ -413,6 +508,43 @@ Answer questions, explain concepts, brainstorm, write emails/messages, and chat 
                 if (choice is! Map) continue;
                 final rawDelta = choice['delta'];
                 final delta = rawDelta is Map ? rawDelta : const {};
+
+                // opencode2api/OpenCode stream tool calls in fragments. Merge
+                // them by index so the full name/arguments survive.
+                final rawToolCalls = delta['tool_calls'];
+                if (rawToolCalls is List) {
+                  for (final call in rawToolCalls) {
+                    if (call is! Map) continue;
+                    final rawIndex = call['index'];
+                    final index = rawIndex is num
+                        ? rawIndex.toInt()
+                        : toolCallBuffers.length;
+                    final merged = toolCallBuffers.putIfAbsent(
+                      index,
+                      () => <String, dynamic>{},
+                    );
+                    if (call['id'] != null) merged['id'] = call['id'];
+                    if (call['type'] != null) merged['type'] = call['type'];
+                    final function = call['function'];
+                    if (function is Map) {
+                      final target = merged.putIfAbsent(
+                        'function',
+                        () => <String, dynamic>{},
+                      );
+                      if (target is Map) {
+                        if (function['name'] != null) {
+                          target['name'] = function['name'];
+                        }
+                        if (function['arguments'] != null) {
+                          target['arguments'] =
+                              '${target['arguments'] ?? ''}'
+                              '${function['arguments']}';
+                        }
+                      }
+                    }
+                  }
+                }
+
                 final rawContent = delta['content'];
                 if (rawContent is String && rawContent.isNotEmpty) {
                   final content = rawContent;
@@ -453,6 +585,28 @@ Answer questions, explain concepts, brainstorm, write emails/messages, and chat 
       finalResponse = finalResponse
           .replaceAll(RegExp(r'<think>.*?</think>', dotAll: true), '')
           .trim();
+
+      if (toolCallBuffers.isNotEmpty) {
+        final calls = toolCallBuffers.entries.toList()
+          ..sort((a, b) => a.key.compareTo(b.key));
+        final toolCalls = calls.map((entry) => entry.value).toList();
+        final toolAction = isAgentMode
+            ? actionJsonFromToolCalls(
+                toolCalls,
+                allowedActions: AgentTools.chatActionNames,
+                response: finalResponse,
+              )
+            : null;
+        final replyText = textFromReplyToolCalls(toolCalls);
+        if (toolAction != null) {
+          // Home screen's parseAction will execute this JSON.
+          finalResponse = toolAction;
+          yield toolAction;
+        } else if (replyText != null && finalResponse.isEmpty) {
+          finalResponse = replyText;
+          yield replyText;
+        }
+      }
 
       if (finalResponse.isEmpty) {
         throw Exception(
@@ -508,6 +662,8 @@ Answer questions, explain concepts, brainstorm, write emails/messages, and chat 
                 'messages': messages,
                 'temperature': _temperature,
                 'max_tokens': _effectiveMaxTokens,
+                'tools': AgentTools.taskTools,
+                'tool_choice': 'auto',
               }),
             )
             .timeout(const Duration(minutes: 30));
@@ -533,7 +689,21 @@ Answer questions, explain concepts, brainstorm, write emails/messages, and chat 
         if (data is! Map<String, dynamic> || !data.containsKey('choices')) {
           throw Exception('Unexpected API response format: $data');
         }
-        String content = data['choices'][0]['message']['content'] as String;
+        final choices = data['choices'];
+        if (choices is! List || choices.isEmpty) {
+          throw Exception('Unexpected API response format: $data');
+        }
+        final choice = choices.first;
+        final message = choice is Map ? choice['message'] : null;
+        final rawContent = message is Map ? message['content'] : null;
+        String content = rawContent is String ? rawContent : '';
+
+        final toolAction = actionJsonFromToolCalls(
+          message is Map ? message['tool_calls'] : null,
+          allowedActions: AgentTools.taskActionNames,
+          response: content,
+        );
+        if (toolAction != null) content = toolAction;
 
         // Strip <think> blocks commonly produced by reasoning models
         content = content
@@ -548,8 +718,9 @@ Answer questions, explain concepts, brainstorm, write emails/messages, and chat 
 
         int tokens = 0;
         if (data.containsKey('usage') &&
-            data['usage']['total_tokens'] != null) {
-          tokens = data['usage']['total_tokens'] as int;
+            data['usage'] is Map &&
+            data['usage']['total_tokens'] is num) {
+          tokens = (data['usage']['total_tokens'] as num).toInt();
         }
         return AiResponse(content, tokens);
       } catch (e) {
@@ -567,42 +738,99 @@ Answer questions, explain concepts, brainstorm, write emails/messages, and chat 
     }
   }
 
+  /// Extract the first JSON object that looks like a PrivateAgent action.
+  /// Handles code fences, leading prose, trailing prose and truncated JSON.
+  static String? extractActionJson(String response) {
+    final trimmed = response.trim();
+    if (trimmed.isEmpty) return null;
+
+    final candidates = <String>[];
+    final codeBlockRegex = RegExp(r'```(?:json)?\s*([\s\S]*?)\s*```');
+    for (final match in codeBlockRegex.allMatches(trimmed)) {
+      final block = match.group(1)?.trim();
+      if (block != null && block.contains('"action"')) {
+        candidates.add(block);
+      }
+    }
+    candidates.add(trimmed);
+
+    for (final candidate in candidates) {
+      final extracted = _balancedJsonObject(candidate);
+      if (extracted != null) return extracted;
+    }
+    return null;
+  }
+
+  static String? _balancedJsonObject(String text) {
+    String? truncatedFallback;
+    var start = text.indexOf('{');
+    while (start != -1) {
+      var depth = 0;
+      var inString = false;
+      var escaped = false;
+      var sawBalanced = false;
+      for (var i = start; i < text.length; i++) {
+        final char = text[i];
+        if (inString) {
+          if (escaped) {
+            escaped = false;
+          } else if (char == r'\') {
+            escaped = true;
+          } else if (char == '"') {
+            inString = false;
+          }
+          continue;
+        }
+        if (char == '"') {
+          inString = true;
+        } else if (char == '{') {
+          depth++;
+        } else if (char == '}') {
+          depth--;
+          if (depth == 0) {
+            sawBalanced = true;
+            final candidate = text.substring(start, i + 1);
+            if (candidate.contains('"action"')) return candidate;
+            break;
+          }
+        }
+      }
+
+      // Remember the first truncated-looking action, but keep scanning so a
+      // complete action object later in the text still wins.
+      if (!sawBalanced && truncatedFallback == null) {
+        final tail = text.substring(start);
+        if (tail.contains('"action"')) truncatedFallback = tail;
+      }
+      start = text.indexOf('{', start + 1);
+    }
+    return truncatedFallback;
+  }
+
   /// Parse the AI response to check if it's an action or plain text
   AgentAction? parseAction(String response) {
     // Try to parse as JSON action
     try {
-      final trimmed = response.trim();
-      // Handle if the response is wrapped in code fences
-      String jsonStr = trimmed;
-      if (trimmed.startsWith('```')) {
-        final lines = trimmed.split('\n');
-        lines.removeAt(0); // Remove opening fence
-        if (lines.isNotEmpty && lines.last.trim() == '```') {
-          lines.removeLast(); // Remove closing fence
-        }
-        jsonStr = lines.join('\n').trim();
-      }
+      final extracted = extractActionJson(response);
+      if (extracted == null) return null;
 
-      // If it looks like JSON but is missing a closing brace (common with some local models)
-      if (jsonStr.startsWith('{') && !jsonStr.endsWith('}')) {
-        jsonStr += '\n}';
-      }
-
-      if (jsonStr.startsWith('{') && jsonStr.contains('"action"')) {
+      String jsonStr = extracted;
+      for (var attempt = 0; attempt < 2; attempt++) {
         try {
-          final json = jsonDecode(jsonStr) as Map<String, dynamic>;
-          if (json.containsKey('action')) {
-            return AgentAction.fromJson(json);
-          }
-        } catch (e) {
-          // If it still fails, it might be deeply truncated, try adding another brace
-          if (e.toString().contains('Unexpected end of input')) {
-            jsonStr += '\n}';
-            final json = jsonDecode(jsonStr) as Map<String, dynamic>;
-            if (json.containsKey('action')) {
-              return AgentAction.fromJson(json);
+          final decoded = jsonDecode(jsonStr);
+          if (decoded is Map) {
+            final map = Map<String, dynamic>.from(decoded);
+            if (map.containsKey('action')) {
+              return AgentAction.fromJson(map);
             }
           }
+          return null;
+        } catch (_) {
+          if (attempt == 0) {
+            jsonStr = '$jsonStr\n}';
+            continue;
+          }
+          return null;
         }
       }
     } catch (_) {

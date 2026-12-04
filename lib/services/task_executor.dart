@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:developer' as developer;
+
 import 'ai_service.dart';
 import 'screen_automation_service.dart';
 import 'app_launcher_service.dart';
@@ -54,7 +55,7 @@ class TaskExecutor {
 You are a phone automation agent. You are given a TASK and the current SCREEN content.
 You must decide what single action to take next to accomplish the task.
 
-Respond with ONLY a JSON object (no markdown, no code fences):
+Call exactly ONE of the provided tools for the next step. Ignore any other tools (read, grep, shell, edit, etc.). If tool calling is unavailable, respond with ONLY a JSON object (no markdown, no code fences):
 {
   "action": "action_name",
   "params": {"key": "value"},
@@ -232,8 +233,7 @@ Rules:
       if (lastAction == 'open_app') {
         delay = 3000; // Apps need ~3 seconds to fully cold-start and render
       } else if (lastAction == 'type_text') {
-        delay =
-            2000; // Typing involves keyboards and often triggers heavy network requests (search)
+        delay = 2000; // Typing involves keyboards and often triggers heavy network requests (search)
       } else if (lastAction == 'click_text' || lastAction == 'click_at') {
         delay = 1500; // Clicking usually triggers a screen transition
       } else if (lastAction == 'scroll') {

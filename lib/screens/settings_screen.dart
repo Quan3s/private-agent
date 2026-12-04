@@ -1,14 +1,17 @@
 import 'package:flutter/material.dart';
 import 'package:permission_handler/permission_handler.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+
 import '../main.dart';
 import '../services/ai_service.dart';
 import '../services/shizuku_service.dart';
 import '../services/screen_automation_service.dart';
 import '../services/telegram_service.dart';
 import 'task_history_screen.dart';
+
 import 'package:url_launcher/url_launcher.dart';
 import 'package:flutter_overlay_window/flutter_overlay_window.dart';
+
 import '../config/feature_flags.dart';
 
 class SettingsScreen extends StatefulWidget {
@@ -381,9 +384,9 @@ class _SettingsScreenState extends State<SettingsScreen>
                     width: double.infinity,
                     child: SegmentedButton<ThemeMode>(
                       style: SegmentedButton.styleFrom(
-                        selectedBackgroundColor: Theme.of(
-                          context,
-                        ).colorScheme.primary,
+                        selectedBackgroundColor: Theme.of(context)
+                            .colorScheme
+                            .primary,
                         selectedForegroundColor: Colors.white,
                         backgroundColor: isDark
                             ? const Color(0xFF1E293B)
@@ -489,6 +492,18 @@ class _SettingsScreenState extends State<SettingsScreen>
                     tooltip: 'For local Llama.cpp or LM Studio',
                     onPressed: () =>
                         _baseUrlController.text = 'http://192.168.1.X:8080/v1',
+                  ),
+                  ActionChip(
+                    avatar: const Icon(Icons.terminal_rounded, size: 16),
+                    label: const Text(
+                      'opencode2api',
+                      style: TextStyle(fontSize: 11),
+                    ),
+                    tooltip: 'OpenCode proxy (tool-calling compatible)',
+                    onPressed: () {
+                      _baseUrlController.text = 'http://192.168.1.X:8080/v1';
+                      _modelController.text = 'big-pickle';
+                    },
                   ),
                   ActionChip(
                     label: const Text(

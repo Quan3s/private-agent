@@ -44,6 +44,25 @@ This app requires an AI brain to operate. You can use it **100% for free** by us
 7. Type `openai/gpt-oss-120b:free` (or any other free model) into the Model field.
 8. Enable the **"PrivateAgent Screen Control"** service in your Android Accessibility Settings.
 
+### Using opencode2api (or another self-hosted OpenAI-compatible proxy)
+
+PrivateAgent now sends its own OpenAI `tools` definitions and parses
+`tool_calls` from both streaming and non-streaming responses, so it works with
+proxies that inject their own tool catalog (for example
+[opencode2api](https://github.com/Quan3s/opencode2api) in `opencode_free` mode).
+
+1. Start the proxy and expose it on your LAN, e.g. `http://192.168.1.20:8080`.
+2. In PrivateAgent **Settings**, tap the **"opencode2api"** quick-select chip
+   (or enter `http://192.168.1.20:8080/v1` as the Base URL).
+3. Set the Model to the proxy's model name, e.g. `big-pickle`.
+4. Put the proxy's client API key in the API Key field (use any value if the
+   proxy does not require one).
+
+If your proxy returns an empty `content` with `tool_calls`, PrivateAgent now
+converts the first supported tool call into its internal action JSON instead of
+failing with “empty response”. Plain chat replies can also arrive as a
+`send_reply` tool call and are rendered normally.
+
 ### “Restricted setting” when enabling Screen Control
 
 Android may block accessibility access for apps installed from an APK. This is
