@@ -1,8 +1,10 @@
 import 'dart:convert';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:private_agent/models/agent_action.dart';
 import 'package:private_agent/models/agent_tools.dart';
 import 'package:private_agent/services/ai_service.dart';
+import 'package:private_agent/services/screen_capture_service.dart';
 
 void main() {
   test('recognizes only the NVIDIA hosted API URL', () {
@@ -81,5 +83,77 @@ void main() {
       '{"action":"open_app","params":{"app_name":"Maps"}}',
     );
     expect(AiService.extractActionJson('Just a normal answer.'), isNull);
+  });
+
+  test('declares get_image and get_ocr for chat and task modes', () {
+    final chatNames = AgentTools.chatTools
+        .map((tool) => tool['function']['name'])
+        .toSet();
+    final taskNames = AgentTools.taskTools
+        .map((tool) => tool['function']['name'])
+        .toSet();
+    expect(chatNames, containsAll(['get_image', 'get_ocr']));
+    expect(taskNames, containsAll(['get_image', 'get_ocr']));
+    expect(AgentTools.chatActionNames, containsAll(['get_image', 'get_ocr']));
+    expect(AgentTools.taskActionNames, containsAll(['get_image', 'get_ocr']));
+  });
+
+  test('parses a region from a list or a JSON string', () {
+    final fromList = AgentAction.fromJson({
+      'action': 'get_ocr',
+      'params': {
+        'region': [10, 20, 300, 400],
+      },
+    });
+    final fromString = AgentAction.fromJson({
+      'action': 'get_image',
+      'params': {'region': '[10, 20, 300, 400]', 'with_marks': true},
+    });
+    expect(fromList.region, [10, 20, 300, 400]);
+    expect(fromString.region, [10, 20, 300, 400]);
+    expect(fromString.withMarks, isTrue);
+  });
+
+  test('keeps only the newest screenshot in the LLM history', () {
+    final service = AiService()
+      ..addToolResultMessage(
+        'first capture',
+        imageDataUrl: 'data:image/jpeg;base64,AAA',
+      )
+      ..addToolResultMessage(
+        'second capture',
+        imageDataUrl: 'data:image/jpeg;base64,BBB',
+      );
+
+    final images = service.conversationHistory.expand((message) {
+      final content = message['content'];
+      if (content is! List) return const <dynamic>[];
+      return content.where(
+        (part) => part is Map && part['type'] == 'image_url',
+      );
+    }).toList();
+
+    expect(images, hasLength(1));
+    expect((images.single as Map)['image_url']['url'], contains('BBB'));
+  });
+
+  test('formats OCR lines without inventing text', () {
+    const empty = ScreenCaptureResult(
+      ok: true,
+      note: 'Không tìm thấy chữ nào trên màn hình.',
+    );
+    expect(empty.formatOcr(), startsWith('[]'));
+
+    final withLines = ScreenCaptureResult.fromMap({
+      'ok': true,
+      'lines': [
+        {
+          'text': 'Đăng nhập',
+          'bounds': [320, 1480, 760, 1560],
+        },
+      ],
+    });
+    expect(withLines.formatOcr(), contains('"text":"Đăng nhập"'));
+    expect(withLines.formatOcr(), contains('[320,1480,760,1560]'));
   });
 }

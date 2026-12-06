@@ -107,56 +107,38 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     _scrollToBottom();
     await _saveSession();
 
-    // Add empty placeholder assistant message for streaming
-    final assistantMessage = ChatMessage(role: 'assistant', content: '');
-    setState(() {
-      _messages.add(assistantMessage);
-    });
-    final assistantIndex = _messages.length - 1;
+    final isAgent = _mode == 'agent';
+    var input = text.trim();
+    var appendUserText = true;
 
     try {
-      final isAgent = _mode == 'agent';
-      final stream = _aiService
-          .sendMessageStream(text.trim(), isAgentMode: isAgent)
-          .timeout(
-            const Duration(seconds: 90),
-            onTimeout: (sink) {
-              sink.addError(
-                TimeoutException(
-                  'The model did not return visible text within 90 seconds.',
-                ),
-              );
-              sink.close();
-            },
-          );
-      String accumulated = '';
+      // The model may ask for the screen (get_ocr/get_image) before it can
+      // decide what to do. Feed those read-only results back, bounded so a
+      // confused model cannot loop forever.
+      for (var round = 0; round < 3; round++) {
+        final assistantIndex = await _streamIntoMessage(
+          input,
+          appendUserText: appendUserText,
+          isAgent: isAgent,
+        );
+        if (assistantIndex == null) break;
 
-      await for (final chunk in stream) {
-        accumulated += chunk;
-        if (mounted) {
-          setState(() {
-            _messages[assistantIndex] = ChatMessage(
-              role: 'assistant',
-              content: accumulated,
-            );
-          });
-          _scrollToBottom();
+        final accumulated = _messages[assistantIndex].content;
+        final action = _aiService.parseAction(accumulated);
+
+        if (action == null) {
+          // Plain text response, we already rendered it, just speak it.
+          _voiceService.speak(accumulated);
+          break;
         }
-      }
-      await _saveSession();
 
-      // Check if it's an action
-      final action = _aiService.parseAction(accumulated);
-
-      if (action != null) {
-        // If it's an action, we remove the raw JSON message from display
+        // If it's an action, remove the raw JSON message from display.
         setState(() {
           _messages.removeAt(assistantIndex);
         });
 
         await _showTaskProgressOverlay('Starting: ${text.trim()}');
 
-        // Execute the action (pass aiService for multi-step tasks)
         final result = await _actionHandler.execute(
           action,
           aiService: _aiService,
@@ -205,14 +187,79 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
           );
         }
         await _saveSession();
-      } else {
-        // Plain text response, we already rendered it, just speak it
-        _voiceService.speak(accumulated);
+
+        final canContinue =
+            isAgent &&
+            (action.action == 'get_ocr' ||
+                (action.action == 'get_image' && result.imageDataUrl != null));
+        if (!canContinue) break;
+
+        _aiService.addToolResultMessage(
+          result.details ?? '',
+          imageDataUrl: result.imageDataUrl,
+        );
+        input = '';
+        appendUserText = false;
       }
+    } finally {
+      if (mounted) {
+        setState(() {
+          _isLoading = false;
+        });
+        _scrollToBottom();
+        _updateOverlayState();
+      }
+    }
+  }
+
+  /// Streams one LLM turn into a chat bubble and returns its index.
+  Future<int?> _streamIntoMessage(
+    String input, {
+    required bool appendUserText,
+    required bool isAgent,
+  }) async {
+    final assistantMessage = ChatMessage(role: 'assistant', content: '');
+    setState(() {
+      _messages.add(assistantMessage);
+    });
+    final assistantIndex = _messages.length - 1;
+
+    try {
+      final stream =
+          (appendUserText
+                  ? _aiService.sendMessageStream(input, isAgentMode: isAgent)
+                  : _aiService.continueStream(isAgentMode: isAgent))
+              .timeout(
+                const Duration(seconds: 90),
+                onTimeout: (sink) {
+                  sink.addError(
+                    TimeoutException(
+                      'The model did not return visible text within 90 seconds.',
+                    ),
+                  );
+                  sink.close();
+                },
+              );
+
+      var accumulated = '';
+      await for (final chunk in stream) {
+        accumulated += chunk;
+        if (mounted) {
+          setState(() {
+            _messages[assistantIndex] = ChatMessage(
+              role: 'assistant',
+              content: accumulated,
+            );
+          });
+          _scrollToBottom();
+        }
+      }
+      await _saveSession();
+      return assistantIndex;
     } catch (e) {
       if (mounted) {
         setState(() {
-          if (_messages.isNotEmpty && _messages.length > assistantIndex) {
+          if (_messages.length > assistantIndex) {
             _messages.removeAt(assistantIndex);
           }
           _messages.add(
@@ -223,14 +270,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
           );
         });
       }
-    } finally {
-      if (mounted) {
-        setState(() {
-          _isLoading = false;
-        });
-        _scrollToBottom();
-        _updateOverlayState();
-      }
+      return null;
     }
   }
 

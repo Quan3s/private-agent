@@ -4,6 +4,7 @@ import 'dart:developer' as developer;
 
 import 'ai_service.dart';
 import 'screen_automation_service.dart';
+import 'screen_capture_service.dart';
 import 'app_launcher_service.dart';
 import 'notification_service.dart';
 import 'task_history_logger.dart';
@@ -19,6 +20,7 @@ import '../models/saved_skill.dart';
 class TaskExecutor {
   final AiService _aiService;
   final ScreenAutomationService _screenService;
+  final ScreenCaptureService _screenCapture = ScreenCaptureService();
   final AppLauncherService _appLauncher;
   final ShizukuService _shizukuService;
   final NotificationService _notificationService = NotificationService();
@@ -74,11 +76,17 @@ Available actions:
 - press_home: {} - Press the home button
 - open_app: {"app_name": "WhatsApp"} - Open an app
 - wait: {} - Wait a moment for content to load
+- get_ocr: {"region": [x1,y1,x2,y2]} - OCR the screen (or region) when the UI tree is empty or missing text
+- get_image: {"region": [x1,y1,x2,y2], "with_marks": true} - Send a screenshot to you as an image (vision models only)
 - done: {} - Task is complete
 
 Rules:
 - You will receive a TEXT DUMP of the accessibility tree containing exact text strings and center coordinates.
 - ALWAYS use the text dump to decide your next action.
+- Screen fallback order: UI tree FIRST. If the dump has fewer than 3 useful elements or is missing the text you need, call get_ocr.
+- If OCR still does not tell you where to tap (game, canvas, image-only content), call get_image.
+- If get_image reports blocked capture or missing permission, STOP and tell the user; never guess.
+- Do not call get_image every step; only when the UI tree and OCR are not enough.
 - If you need to click something, prefer using `click_text`. If the element does not have text, use `click_at` with the coordinates provided in the text dump.
 - When typing in a search box, you MUST click it first, wait a step, and THEN type.
 - After typing a search query, use `press_enter` once. If the screen does not change, click the exact visible suggestion text. Do not repeat the same submit action more than twice.
@@ -171,6 +179,9 @@ Rules:
     String lastFailedAction = '';
     int totalTokens = 0;
     final List<ActionStep> executedSteps = [];
+    String? pendingAssistantAction;
+    String? pendingToolResult;
+    String? pendingImageDataUrl;
 
     if (shortcut != null && shortcut.isNotEmpty) {
       results.add('Using navigation shortcut: ${shortcut.length} steps');
@@ -233,7 +244,8 @@ Rules:
       if (lastAction == 'open_app') {
         delay = 3000; // Apps need ~3 seconds to fully cold-start and render
       } else if (lastAction == 'type_text') {
-        delay = 2000; // Typing involves keyboards and often triggers heavy network requests (search)
+        delay =
+            2000; // Typing involves keyboards and often triggers heavy network requests (search)
       } else if (lastAction == 'click_text' || lastAction == 'click_at') {
         delay = 1500; // Clicking usually triggers a screen transition
       } else if (lastAction == 'scroll') {
@@ -274,9 +286,21 @@ Step ${step + 1}/${_aiService.maxSteps}. Look at the text dump and coordinates. 
 
       // 3. Get AI response — races against cancel signal so Stop works immediately
       String response;
+      final followUpAction = pendingAssistantAction;
+      final followUpResult = pendingToolResult;
+      final followUpImage = pendingImageDataUrl;
+      pendingAssistantAction = null;
+      pendingToolResult = null;
+      pendingImageDataUrl = null;
       try {
         _cancelCompleter = Completer<void>();
-        final aiFuture = _aiService.sendTaskMessage(_taskSystemPrompt, prompt);
+        final aiFuture = _aiService.sendTaskMessage(
+          _taskSystemPrompt,
+          prompt,
+          assistantAction: followUpAction,
+          toolResult: followUpResult,
+          imageDataUrl: followUpImage,
+        );
 
         // Race: whichever finishes first wins
         final result = await Future.any([
@@ -388,6 +412,9 @@ Step ${step + 1}/${_aiService.maxSteps}. Look at the text dump and coordinates. 
           final retryResponse = await _aiService.sendTaskMessage(
             _taskSystemPrompt,
             prompt,
+            assistantAction: followUpAction,
+            toolResult: followUpResult,
+            imageDataUrl: followUpImage,
           );
           totalTokens += retryResponse.totalTokens;
           developer.log(
@@ -521,6 +548,68 @@ Step ${step + 1}/${_aiService.maxSteps}. Look at the text dump and coordinates. 
           await Future.delayed(const Duration(seconds: 1));
           actionResult = 'Waited';
           success = true;
+          break;
+
+        case 'get_ocr':
+          final ocr = await _screenCapture.getOcr(region: _regionFrom(params));
+          actionResult = ocr.ok ? ocr.formatOcr() : ocr.errorMessage;
+          success = ocr.ok;
+          break;
+
+        case 'get_image':
+          final capture = await _screenCapture.getImage(
+            region: _regionFrom(params),
+            withMarks:
+                params['with_marks'] == true ||
+                params['with_marks']?.toString() == 'true',
+          );
+          if (!capture.ok) {
+            actionResult = capture.errorMessage;
+            success = false;
+            if (capture.code == 'capture_blocked' ||
+                capture.code == 'permission_missing') {
+              results.add('Step ${step + 1}: $actionResult');
+              _report(actionResult);
+              await _notificationService.showTaskCompleteNotification(
+                'Không thể xem màn hình',
+                actionResult,
+              );
+              await TaskHistoryLogger.logTask(
+                userGoal,
+                'Failed',
+                totalTokens,
+                step,
+                results,
+              );
+              await _screenService.showToast('Dừng: không xem được màn hình');
+              return actionResult;
+            }
+          } else {
+            final buffer = StringBuffer(
+              '[get_image result] Ảnh màn hình được đính kèm trong tin nhắn '
+              'user này.',
+            );
+            if (capture.marks.isNotEmpty) {
+              buffer.write(' Phần tử bấm được: ');
+              buffer.write(
+                capture.marks
+                    .map(
+                      (m) =>
+                          '#${m['id']} bounds=${m['bounds']} '
+                          'center=${m['center']}',
+                    )
+                    .join('; '),
+              );
+            }
+            pendingAssistantAction = jsonEncode({
+              'action': 'get_image',
+              'params': params,
+            });
+            pendingToolResult = buffer.toString();
+            pendingImageDataUrl = capture.imageDataUrl;
+            actionResult = 'Đã gửi ảnh màn hình cho LLM.';
+            success = true;
+          }
           break;
 
         case 'done':
@@ -658,6 +747,22 @@ Step ${step + 1}/${_aiService.maxSteps}. Look at the text dump and coordinates. 
 
   void _report(String message) {
     onProgress?.call(message);
+  }
+
+  List<int>? _regionFrom(Map<String, dynamic> params) {
+    final value = params['region'];
+    if (value is! List || value.length != 4) return null;
+    final region = <int>[];
+    for (final item in value) {
+      if (item is num) {
+        region.add(item.toInt());
+      } else {
+        final parsed = int.tryParse(item.toString());
+        if (parsed == null) return null;
+        region.add(parsed);
+      }
+    }
+    return region;
   }
 
   Future<bool> _submitKeyboardAction() async {

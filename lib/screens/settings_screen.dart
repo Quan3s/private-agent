@@ -6,6 +6,7 @@ import '../main.dart';
 import '../services/ai_service.dart';
 import '../services/shizuku_service.dart';
 import '../services/screen_automation_service.dart';
+import '../services/screen_capture_service.dart';
 import '../services/telegram_service.dart';
 import 'task_history_screen.dart';
 
@@ -48,6 +49,9 @@ class _SettingsScreenState extends State<SettingsScreen>
   bool _useSystemPrompt = true;
   bool _floatingIconEnabled = false;
   bool _isOverlayPermissionGranted = false;
+  bool _screenCaptureGranted = false;
+
+  final ScreenCaptureService _screenCapture = ScreenCaptureService();
 
   final Map<String, PermissionStatus> _permissions = {};
 
@@ -136,9 +140,11 @@ class _SettingsScreenState extends State<SettingsScreen>
     final overlayGranted = FeatureFlags.floatingOverlayEnabled
         ? await FlutterOverlayWindow.isPermissionGranted()
         : false;
+    final screenCaptureGranted = await _screenCapture.hasPermission();
     if (mounted) {
       setState(() {
         _isOverlayPermissionGranted = overlayGranted;
+        _screenCaptureGranted = screenCaptureGranted;
       });
     }
   }
@@ -384,9 +390,9 @@ class _SettingsScreenState extends State<SettingsScreen>
                     width: double.infinity,
                     child: SegmentedButton<ThemeMode>(
                       style: SegmentedButton.styleFrom(
-                        selectedBackgroundColor: Theme.of(context)
-                            .colorScheme
-                            .primary,
+                        selectedBackgroundColor: Theme.of(
+                          context,
+                        ).colorScheme.primary,
                         selectedForegroundColor: Colors.white,
                         backgroundColor: isDark
                             ? const Color(0xFF1E293B)
@@ -802,7 +808,16 @@ class _SettingsScreenState extends State<SettingsScreen>
             children: [_buildAccessibilityCard()],
           ),
 
-          // 7. System Permissions Card
+          // 7. Screen capture (MediaProjection) Card
+          _buildSettingsCard(
+            icon: Icons.photo_camera_outlined,
+            title: 'Screen capture (MediaProjection)',
+            subtitle: 'Required for get_image / get_ocr on Android 10',
+            isDark: isDark,
+            children: [_buildScreenCaptureCard()],
+          ),
+
+          // 8. System Permissions Card
           _buildSettingsCard(
             icon: Icons.security_outlined,
             title: 'App Permissions',
@@ -811,7 +826,7 @@ class _SettingsScreenState extends State<SettingsScreen>
             children: _buildPermissionTiles(),
           ),
 
-          // 8. Task History Card
+          // 9. Task History Card
           _buildSettingsCard(
             icon: Icons.history_outlined,
             title: 'Execution logs',
@@ -1108,6 +1123,85 @@ class _SettingsScreenState extends State<SettingsScreen>
           ),
         );
       },
+    );
+  }
+
+  Widget _buildScreenCaptureCard() {
+    return Card(
+      child: Padding(
+        padding: const EdgeInsets.all(16),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              children: [
+                Icon(
+                  _screenCaptureGranted
+                      ? Icons.screenshot
+                      : Icons.screenshot_monitor,
+                  color: _screenCaptureGranted ? Colors.green : Colors.grey,
+                ),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    _screenCaptureGranted
+                        ? 'Screen capture permission granted'
+                        : 'Screen capture permission not granted',
+                    style: TextStyle(
+                      fontWeight: FontWeight.w600,
+                      color: _screenCaptureGranted ? Colors.green : Colors.grey,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 12),
+            Text(
+              _screenCaptureGranted
+                  ? 'get_image and get_ocr can capture the screen. Android '
+                        'shows a notification while capture is active.'
+                  : 'get_image and get_ocr need Android\'s screen capture '
+                        'consent. Grant it once; Android 10 keeps it until you '
+                        'stop it, revoke it, or reboot.',
+              style: const TextStyle(fontSize: 13),
+            ),
+            const SizedBox(height: 12),
+            Wrap(
+              spacing: 8,
+              children: [
+                OutlinedButton.icon(
+                  onPressed: () async {
+                    final granted = await _screenCapture.requestPermission();
+                    if (!mounted) return;
+                    setState(() => _screenCaptureGranted = granted);
+                    ScaffoldMessenger.of(context).showSnackBar(
+                      SnackBar(
+                        content: Text(
+                          granted
+                              ? 'Screen capture permission granted.'
+                              : 'Screen capture permission was not granted.',
+                        ),
+                      ),
+                    );
+                  },
+                  icon: const Icon(Icons.screenshot),
+                  label: Text(_screenCaptureGranted ? 'Re-grant' : 'Grant'),
+                ),
+                if (_screenCaptureGranted)
+                  TextButton.icon(
+                    onPressed: () async {
+                      await _screenCapture.releasePermission();
+                      if (!mounted) return;
+                      setState(() => _screenCaptureGranted = false);
+                    },
+                    icon: const Icon(Icons.stop_circle_outlined),
+                    label: const Text('Stop capture'),
+                  ),
+              ],
+            ),
+          ],
+        ),
+      ),
     );
   }
 }

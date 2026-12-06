@@ -46,4 +46,7 @@ flutter {
 
 dependencies {
     coreLibraryDesugaring("com.android.tools:desugar_jdk_libs:2.1.4")
+    // Bundled ML Kit OCR: the model ships in the APK, works offline and
+    // includes armeabi-v7a native libraries.
+    implementation("com.google.mlkit:text-recognition:16.0.1")
 }

@@ -1,6 +1,11 @@
 package com.orailnoor.privateagent
 
+import android.app.Activity
+import android.content.Context
 import android.content.Intent
+import android.media.projection.MediaProjectionManager
+import android.os.Handler
+import android.os.Looper
 import android.provider.Settings
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
@@ -13,6 +18,7 @@ import android.view.WindowManager
 import android.view.View
 import android.widget.Button
 import android.net.Uri
+import java.util.concurrent.Executors
 
 class MainActivity : FlutterActivity() {
     private val CHANNEL = "com.privateagent/accessibility"
@@ -42,9 +48,125 @@ class MainActivity : FlutterActivity() {
         )
 
         registerAccessibilityChannel(flutterEngine, this)
+        registerScreenCaptureChannel(flutterEngine, this, this)
+    }
+
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode != REQUEST_SCREEN_CAPTURE) return
+        val pending = pendingScreenCaptureResult ?: return
+        pendingScreenCaptureResult = null
+        if (resultCode == Activity.RESULT_OK && data != null) {
+            try {
+                ScreenCaptureService.start(this, resultCode, data)
+            } catch (e: Exception) {
+                pending.success(false)
+                return
+            }
+            Thread {
+                var tries = 0
+                while (!ScreenCaptureManager.hasPermission() && tries < 50) {
+                    try {
+                        Thread.sleep(40)
+                    } catch (_: InterruptedException) {
+                        break
+                    }
+                    tries++
+                }
+                val granted = ScreenCaptureManager.hasPermission()
+                Handler(Looper.getMainLooper()).post { pending.success(granted) }
+            }.start()
+        } else {
+            pending.success(false)
+        }
     }
 
     companion object {
+        private const val REQUEST_SCREEN_CAPTURE = 4801
+        private var pendingScreenCaptureResult: MethodChannel.Result? = null
+        private val captureExecutor = Executors.newSingleThreadExecutor()
+
+        /**
+         * MediaProjection-backed capture. Registered from the main activity;
+         * [activity] is null for background engines, where asking the user for
+         * consent is not possible.
+         */
+        fun registerScreenCaptureChannel(
+            flutterEngine: FlutterEngine,
+            context: Context,
+            activity: Activity?,
+        ) {
+            MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "com.privateagent/screen_capture")
+                .setMethodCallHandler { call, result ->
+                    when (call.method) {
+                        "hasPermission" -> result.success(ScreenCaptureManager.hasPermission())
+
+                        "requestPermission" -> {
+                            if (activity == null) {
+                                result.error(
+                                    "NO_ACTIVITY",
+                                    "Open PrivateAgent to grant screen capture permission",
+                                    null,
+                                )
+                            } else if (pendingScreenCaptureResult != null) {
+                                result.error(
+                                    "PENDING",
+                                    "A screen capture permission dialog is already open",
+                                    null,
+                                )
+                            } else {
+                                pendingScreenCaptureResult = result
+                                try {
+                                    val manager = activity.getSystemService(
+                                        Context.MEDIA_PROJECTION_SERVICE,
+                                    ) as MediaProjectionManager
+                                    activity.startActivityForResult(
+                                        manager.createScreenCaptureIntent(),
+                                        REQUEST_SCREEN_CAPTURE,
+                                    )
+                                } catch (e: Exception) {
+                                    pendingScreenCaptureResult = null
+                                    result.error("REQUEST_FAILED", e.message, null)
+                                }
+                            }
+                        }
+
+                        "releasePermission" -> {
+                            ScreenCaptureService.stop(context)
+                            result.success(true)
+                        }
+
+                        "getImage" -> {
+                            val region = call.argument<List<Any>>("region")
+                                ?.mapNotNull { (it as? Number)?.toInt() }
+                            val withMarks = call.argument<Boolean>("with_marks") ?: false
+                            captureExecutor.execute {
+                                val value = try {
+                                    ScreenUnderstanding.captureImage(context, region, withMarks)
+                                } catch (e: Throwable) {
+                                    mapOf("ok" to false, "code" to "capture_failed")
+                                }
+                                Handler(Looper.getMainLooper()).post { result.success(value) }
+                            }
+                        }
+
+                        "getOcr" -> {
+                            val region = call.argument<List<Any>>("region")
+                                ?.mapNotNull { (it as? Number)?.toInt() }
+                            captureExecutor.execute {
+                                val value = try {
+                                    ScreenUnderstanding.captureOcr(context, region)
+                                } catch (e: Throwable) {
+                                    mapOf("ok" to false, "code" to "ocr_failed")
+                                }
+                                Handler(Looper.getMainLooper()).post { result.success(value) }
+                            }
+                        }
+
+                        else -> result.notImplemented()
+                    }
+                }
+        }
         fun registerAccessibilityChannel(flutterEngine: FlutterEngine, context: android.content.Context) {
             MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "com.privateagent/accessibility")
                 .setMethodCallHandler { call, result ->

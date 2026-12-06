@@ -31,6 +31,59 @@ class AgentTools {
     },
   };
 
+  /// Optional `[x1,y1,x2,y2]` crop in real screen pixels.
+  static const Map<String, dynamic> _regionParameter = {
+    'type': 'array',
+    'items': {'type': 'number'},
+    'minItems': 4,
+    'maxItems': 4,
+    'description':
+        'Optional screen region [x1,y1,x2,y2] in real screen pixels. '
+        'Omit to use the whole screen.',
+  };
+
+  /// OCR fallback for when the accessibility UI tree is empty or misses text.
+  static const Map<String, dynamic> getOcrTool = {
+    'type': 'function',
+    'function': {
+      'name': 'get_ocr',
+      'description':
+          'Read text from the screen with on-device OCR. Use this when the '
+          'accessibility UI tree has fewer than 3 useful elements or is '
+          'missing the text you need. Returns lines with their real screen '
+          'bounds.',
+      'parameters': {
+        'type': 'object',
+        'properties': {'region': _regionParameter},
+      },
+    },
+  };
+
+  /// Screenshot fallback for content that only exists as pixels.
+  static const Map<String, dynamic> getImageTool = {
+    'type': 'function',
+    'function': {
+      'name': 'get_image',
+      'description':
+          'Send the current screen (or a region) to you as a JPEG image. Only '
+          'use this when the UI tree and OCR still cannot show where to tap, '
+          'for example in games, canvases or image-only content. The image '
+          'arrives in the next user message. Requires a vision-capable model.',
+      'parameters': {
+        'type': 'object',
+        'properties': {
+          'region': _regionParameter,
+          'with_marks': {
+            'type': 'boolean',
+            'description':
+                'When true, draws numbered markers on clickable UI elements '
+                'and returns the id -> bounds table so you can say "tap 7".',
+          },
+        },
+      },
+    },
+  };
+
   /// Tools available to the conversational/agent-mode assistant.
   static const List<Map<String, dynamic>> chatTools = [
     {
@@ -177,6 +230,8 @@ class AgentTools {
         },
       },
     },
+    getOcrTool,
+    getImageTool,
     replyTool,
   ];
 
@@ -310,6 +365,8 @@ class AgentTools {
         'parameters': {'type': 'object', 'properties': {}},
       },
     },
+    getOcrTool,
+    getImageTool,
     {
       'type': 'function',
       'function': {
@@ -341,6 +398,8 @@ class AgentTools {
     'read_screen',
     'press_back',
     'execute_task',
+    'get_ocr',
+    'get_image',
   };
 
   static const Set<String> taskActionNames = {
@@ -354,6 +413,8 @@ class AgentTools {
     'press_home',
     'open_app',
     'wait',
+    'get_ocr',
+    'get_image',
     'done',
   };
 }
