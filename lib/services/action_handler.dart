@@ -7,6 +7,7 @@ import 'alarm_service.dart';
 import 'system_control_service.dart';
 import 'shizuku_service.dart';
 import 'screen_automation_service.dart';
+import 'screen_capture_service.dart';
 import 'task_executor.dart';
 import 'ai_service.dart';
 
@@ -18,6 +19,7 @@ class ActionHandler {
   final SystemControlService _systemControl = SystemControlService();
   final ShizukuService _shizuku = ShizukuService();
   final ScreenAutomationService _screenAutomation = ScreenAutomationService();
+  final ScreenCaptureService _screenCapture = ScreenCaptureService();
 
   ShizukuService get shizuku => _shizuku;
   ScreenAutomationService get screenAutomation => _screenAutomation;
@@ -33,6 +35,7 @@ class ActionHandler {
   }) async {
     try {
       String result;
+      String? imageDataUrl;
 
       switch (action.action) {
         case 'open_app':
@@ -120,16 +123,62 @@ class ActionHandler {
           result = await _screenAutomation.getScreenDescription();
           break;
 
+        case 'get_ocr':
+          final ocr = await _screenCapture.getOcr(region: action.region);
+          result = ocr.ok ? ocr.formatOcr() : ocr.errorMessage;
+          break;
+
+        case 'get_image':
+          final capture = await _screenCapture.getImage(
+            region: action.region,
+            withMarks: action.withMarks,
+          );
+          if (!capture.ok) {
+            result = capture.errorMessage;
+          } else {
+            final buffer = StringBuffer(
+              '[get_image] Ảnh màn hình đã được đính kèm trong tin nhắn user '
+              'ngay sau đây.',
+            );
+            if (capture.width != null && capture.height != null) {
+              buffer.write(
+                ' Kích thước ảnh: ${capture.width}x${capture.height}.',
+              );
+            }
+            if (capture.marks.isNotEmpty) {
+              buffer.write(' Phần tử bấm được (id -> bounds thật): ');
+              buffer.write(
+                capture.marks
+                    .map(
+                      (m) =>
+                          '#${m['id']} "${m['text']}" '
+                          'bounds=${m['bounds']} center=${m['center']}',
+                    )
+                    .join('; '),
+              );
+            } else if (action.withMarks) {
+              buffer.write(' Không có phần tử bấm được nào trong vùng ảnh.');
+            }
+            result = buffer.toString();
+            imageDataUrl = capture.imageDataUrl;
+          }
+          break;
+
         case 'click_element':
           final text = action.params['text'] as String? ?? '';
           final success = await _screenAutomation.clickByText(text);
-          result = success ? 'Clicked "$text"' : 'Could not find "$text" to click';
+          result = success
+              ? 'Clicked "$text"'
+              : 'Could not find "$text" to click';
           break;
 
         case 'type_on_screen':
           final text = action.params['text'] as String? ?? '';
           final hint = action.params['field_hint'] as String?;
-          final success = await _screenAutomation.typeText(text, fieldHint: hint);
+          final success = await _screenAutomation.typeText(
+            text,
+            fieldHint: hint,
+          );
           result = success ? 'Typed "$text"' : 'Could not type into field';
           break;
 
@@ -171,6 +220,7 @@ class ActionHandler {
         actionType: action.action,
         success: true,
         details: result,
+        imageDataUrl: imageDataUrl,
       );
     } catch (e) {
       return AgentActionResult(

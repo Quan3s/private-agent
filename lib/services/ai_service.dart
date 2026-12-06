@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'dart:developer' as developer;
 
 import 'package:http/http.dart' as http;
+import 'package:flutter/foundation.dart' show visibleForTesting;
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../models/agent_action.dart';
@@ -60,7 +61,7 @@ class AiService {
   int _maxTokens = 1024;
   bool _useScreenCompression = true;
   bool _useSystemPrompt = true;
-  final List<Map<String, String>> _conversationHistory = [];
+  final List<Map<String, dynamic>> _conversationHistory = [];
 
   static const String _systemPrompt = '''
 You are PrivateAgent, a helpful AI assistant that controls an Android phone. You can perform device actions and also have normal conversations.
@@ -81,6 +82,8 @@ SIMPLE ACTIONS (single step only):
 - set_volume: {"level": 50} - Sets volume (0-100)
 - set_brightness: {"level": 50} - Sets brightness (0-100)
 - read_screen: {} - Read what's currently on the screen
+- get_ocr: {"region": [x1,y1,x2,y2]} - OCR the screen (or a region) when the UI tree is empty or missing text
+- get_image: {"region": [x1,y1,x2,y2], "with_marks": true} - Send a screenshot to you as an image (vision models only)
 - press_back: {} - Press the back button
 
 MULTI-STEP TASK (for anything that requires more than one action):
@@ -89,6 +92,13 @@ MULTI-STEP TASK (for anything that requires more than one action):
 CRITICAL RULES:
 1. If the user request contains "and" or involves MULTIPLE steps (open + search, open + send, open + find, etc.), you MUST use execute_task. NEVER use open_app for these.
 2. execute_task handles everything: opening apps, finding elements, clicking, typing, scrolling.
+
+SCREEN FALLBACK RULES (get_ocr / get_image):
+1. Always prefer the accessibility UI tree first; it is cheaper and more precise.
+2. If the UI tree has fewer than 3 useful elements or is missing the text you need, call get_ocr.
+3. If OCR still does not tell you where to tap (games, canvases, image-only content), call get_image.
+4. If get_image reports that capture is blocked or permission is missing, stop and tell the user. Never guess.
+5. Do not call get_image every step; only when it is really needed.
 
 Examples of when to use execute_task:
 - "Create a new alarm for 7 AM" → execute_task with goal "Create a new alarm for 7 AM"
@@ -270,10 +280,61 @@ Answer questions, explain concepts, brainstorm, write emails/messages, and chat 
 
   void addHistoryMessage(String role, String content) {
     _conversationHistory.add({'role': role, 'content': content});
+    _trimHistory();
+  }
+
+  /// Appends a tool result as a user message. When [imageDataUrl] is set the
+  /// content becomes an OpenAI-compatible parts array (text + image_url),
+  /// which is the only place images are valid.
+  void addToolResultMessage(String toolResult, {String? imageDataUrl}) {
+    _conversationHistory.add({
+      'role': 'user',
+      'content': imageDataUrl == null
+          ? toolResult
+          : [
+              {'type': 'text', 'text': toolResult},
+              {
+                'type': 'image_url',
+                'image_url': {'url': imageDataUrl},
+              },
+            ],
+    });
+    _pruneImages();
+    _trimHistory();
+  }
+
+  void _trimHistory() {
     if (_conversationHistory.length > 20) {
       _conversationHistory.removeRange(0, _conversationHistory.length - 20);
     }
   }
+
+  /// Keeps only the newest screenshot in the history. Older screenshots are
+  /// stale (the screen has changed) and waste tokens.
+  void _pruneImages() {
+    var lastImageMessage = -1;
+    for (var i = 0; i < _conversationHistory.length; i++) {
+      final content = _conversationHistory[i]['content'];
+      if (content is List &&
+          content.any((part) => part is Map && part['type'] == 'image_url')) {
+        lastImageMessage = i;
+      }
+    }
+    for (var i = 0; i < _conversationHistory.length; i++) {
+      if (i == lastImageMessage) continue;
+      final content = _conversationHistory[i]['content'];
+      if (content is! List) continue;
+      final filtered = content
+          .where((part) => !(part is Map && part['type'] == 'image_url'))
+          .toList();
+      _conversationHistory[i]['content'] = filtered.isEmpty
+          ? '[old screenshot removed]'
+          : filtered;
+    }
+  }
+
+  @visibleForTesting
+  List<Map<String, dynamic>> get conversationHistory => _conversationHistory;
 
   /// Send a message to the AI and get a response.
   Future<String> sendMessage(String message, {bool isAgentMode = true}) async {
@@ -421,11 +482,21 @@ Answer questions, explain concepts, brainstorm, write emails/messages, and chat 
     }
 
     _conversationHistory.add({'role': 'user', 'content': message});
+    _trimHistory();
 
-    if (_conversationHistory.length > 20) {
-      _conversationHistory.removeRange(0, _conversationHistory.length - 20);
+    yield* _streamChat(isAgentMode: isAgentMode);
+  }
+
+  /// Continues the current conversation without adding another text message.
+  /// Used after a tool result (and its screenshot) was appended to history.
+  Stream<String> continueStream({bool isAgentMode = true}) async* {
+    if (_apiKey == null || _apiKey!.isEmpty) {
+      throw Exception('API Key is not configured. Please go to Settings.');
     }
+    yield* _streamChat(isAgentMode: isAgentMode);
+  }
 
+  Stream<String> _streamChat({required bool isAgentMode}) async* {
     try {
       final systemPrompt = isAgentMode ? _systemPrompt : _chatSystemPrompt;
       final messages = [
@@ -615,6 +686,7 @@ Answer questions, explain concepts, brainstorm, write emails/messages, and chat 
         );
       }
       _conversationHistory.add({'role': 'assistant', 'content': finalResponse});
+      _trimHistory();
     } catch (e) {
       if (e is Exception) rethrow;
       throw Exception('Network error: $e');
@@ -623,7 +695,13 @@ Answer questions, explain concepts, brainstorm, write emails/messages, and chat 
 
   /// Send a task execution message — no conversation history, low temperature, limited tokens.
   /// This is much faster and cheaper than sendMessage.
-  Future<AiResponse> sendTaskMessage(String systemPrompt, String prompt) async {
+  Future<AiResponse> sendTaskMessage(
+    String systemPrompt,
+    String prompt, {
+    String? assistantAction,
+    String? toolResult,
+    String? imageDataUrl,
+  }) async {
     if (_apiKey == null || _apiKey!.isEmpty) {
       throw Exception('API Key is not configured. Please go to Settings.');
     }
@@ -637,6 +715,24 @@ Answer questions, explain concepts, brainstorm, write emails/messages, and chat 
         final messages = [
           if (_useSystemPrompt) {'role': 'system', 'content': systemPrompt},
           {'role': 'user', 'content': prompt},
+          if (assistantAction != null)
+            {'role': 'assistant', 'content': assistantAction},
+          if (toolResult != null || imageDataUrl != null)
+            {
+              'role': 'user',
+              'content': imageDataUrl == null
+                  ? (toolResult ?? '')
+                  : [
+                      {
+                        'type': 'text',
+                        'text': toolResult ?? 'Screenshot attached.',
+                      },
+                      {
+                        'type': 'image_url',
+                        'image_url': {'url': imageDataUrl},
+                      },
+                    ],
+            },
         ];
 
         String requestUrl = _baseUrl;
